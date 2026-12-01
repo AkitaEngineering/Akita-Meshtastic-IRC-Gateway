@@ -18,8 +18,9 @@ import irc.strings
 
 IRC_LINE_BYTES = 510  # Excludes the terminating CRLF.
 MESH_PAYLOAD_BYTES = 233
-REPLY_APP = 32
 TEXT_MESSAGE_APP = 1
+TRACEROUTE_APP = 70
+_BROADCAST_TO = {0xFFFFFFFF, "4294967295", "^all", -1}
 
 
 class GatewayError(RuntimeError):
@@ -45,6 +46,41 @@ def _validate_mesh_text(text: str) -> None:
     size = len(text.encode("utf-8"))
     if size > MESH_PAYLOAD_BYTES:
         raise GatewayError(f"message is {size} bytes; maximum is {MESH_PAYLOAD_BYTES} UTF-8 bytes")
+
+
+def _metric(packet: Mapping[str, Any], *names: str) -> object:
+    """Return the first numeric packet field, accepting library and MQTT names."""
+    for name in names:
+        value = packet.get(name)
+        if isinstance(value, (int, float)):
+            return value
+    return "N/A"
+
+
+def _message_text(decoded: Mapping[str, Any]) -> str | None:
+    text = decoded.get("text")
+    if isinstance(text, str):
+        return text
+    payload = decoded.get("payload")
+    if isinstance(payload, (bytes, bytearray)):
+        return payload.decode("utf-8", errors="replace")
+    return None
+
+
+def _degrees(position: Mapping[str, Any], name: str) -> float | None:
+    value = position.get(name)
+    if isinstance(value, (int, float)):
+        return float(value)
+    raw = position.get(f"{name}I")
+    if isinstance(raw, (int, float)):
+        return float(raw) * 1e-7
+    return None
+
+
+def _is_broadcast(packet: Mapping[str, Any]) -> bool:
+    if packet.get("toId") == "^all":
+        return True
+    return packet.get("to") in _BROADCAST_TO
 
 
 class MockMeshtasticInterface:
@@ -137,7 +173,9 @@ class MockMeshtasticInterface:
             raise GatewayError(f"mesh payload exceeds {MESH_PAYLOAD_BYTES} bytes")
         packet = {"id": int(time.time_ns() & 0xFFFFFFFF), "to": destinationId, "channel": channelIndex}
         if onResponse and (wantResponse or wantAck):
-            if wantResponse:
+            if portNum == TRACEROUTE_APP:
+                decoded = {"portnum": "TRACEROUTE_APP", "traceroute": {"route": [1]}}
+            elif wantResponse:
                 decoded = {"portnum": "REPLY_APP", "payload": data, "text": data.decode(errors="replace")}
             else:
                 decoded = {"portnum": "ROUTING_APP", "routing": {"errorReason": "NONE"}}
@@ -145,8 +183,8 @@ class MockMeshtasticInterface:
                 "from": destinationId,
                 "to": self.my_node_num,
                 "decoded": decoded,
-                "rssi": -65,
-                "snr": 9.0,
+                "rxRssi": -65,
+                "rxSnr": 9.0,
             }
             threading.Timer(0.01, onResponse, args=(response,)).start()
         return packet
@@ -166,10 +204,31 @@ class GatewayIRCClient(irc.server.IRCClient):
         self._connected_at = time.monotonic()
         self._password_failures = 0
         self._quit_reason = "EOF from client"
+        self._welcomed = False
+
+    def _maybe_welcome(self) -> None:
+        """Tell the client how to proceed once PASS, NICK, and USER are complete."""
+        if self._welcomed or not self._is_registered():
+            return
+        self._welcomed = True
+        target = self.nick or "*"
+        self.notice(target, f"Welcome to AMIG ({self.server.servername})")
+        self.notice(target, f"Join {self.server.control_channel_name} and type HELP for commands")
+
+    def _flush_send_queue(self) -> None:
+        """Send queued lines before the socket can close."""
+        while self.send_queue:
+            message = self.send_queue.pop(0)
+            try:
+                self._send(message)
+            except (OSError, self.Disconnect):
+                self.send_queue.clear()
+                return
 
     def _handle_one(self) -> None:
         if not self._is_registered() and time.monotonic() - self._connected_at > self.server.registration_timeout:
             self._send(f":{self.server.servername} ERROR :Registration timeout")
+            self._flush_send_queue()
             raise self.Disconnect()
         super()._handle_one()
 
@@ -220,14 +279,17 @@ class GatewayIRCClient(irc.server.IRCClient):
         if not data:
             raise self.Disconnect()
         self.buffer.feed(data)
-        if len(self.buffer) > 8192:
-            self._send(f":{self.server.servername} ERROR :Input buffer exceeded 8192 bytes")
-            raise self.Disconnect()
-        for raw_line in self.buffer:
-            if len(raw_line) > IRC_LINE_BYTES:
-                self._send(f":{self.server.servername} ERROR :IRC line exceeds {IRC_LINE_BYTES} bytes")
+        try:
+            if len(self.buffer) > 8192:
+                self._send(f":{self.server.servername} ERROR :Input buffer exceeded 8192 bytes")
                 raise self.Disconnect()
-            self._handle_line(raw_line.decode("utf-8", errors="replace"))
+            for raw_line in self.buffer:
+                if len(raw_line) > IRC_LINE_BYTES:
+                    self._send(f":{self.server.servername} ERROR :IRC line exceeds {IRC_LINE_BYTES} bytes")
+                    raise self.Disconnect()
+                self._handle_line(raw_line.decode("utf-8", errors="replace"))
+        finally:
+            self._flush_send_queue()
 
     def handle_pass(self, params: str) -> str:
         supplied = params.lstrip(":")
@@ -260,9 +322,7 @@ class GatewayIRCClient(irc.server.IRCClient):
         if collision:
             raise irc.server.IRCError.from_name("nicknameinuse", f"{requested} :Nickname is already in use")
         response = super().handle_nick(params)
-        if self.nick and not self.user:
-            self.notice(self.nick, f"Welcome to AMIG ({self.server.servername})")
-            self.notice(self.nick, f"Join {self.server.control_channel_name} and type HELP for commands")
+        self._maybe_welcome()
         return response
 
     def handle_user(self, params: str) -> str:
@@ -275,6 +335,7 @@ class GatewayIRCClient(irc.server.IRCClient):
         self.user = user
         self.mode = mode
         self.realname = _truncate_utf8(realname.removeprefix(":"), 128)
+        self._maybe_welcome()
         return ""
 
     def handle_cap(self, params: str) -> str:
@@ -628,13 +689,15 @@ class MeshtasticGatewayServer(irc.server.IRCServer):
         return sender(text, channelIndex=self.default_mesh_channel_index)
 
     def send_mesh_ping(self, destination_id: str, response_callback: Callable[[dict[str, Any]], None]) -> Any:
+        # Stock firmware leaves the example ReplyModule out, so REPLY_APP never
+        # comes back. Traceroute is the echo production nodes actually answer.
         self._reserve_mesh_send()
         return self._send_with_response_timeout(
             lambda callback: self.mesh_interface.sendData(
-                b"ping",
+                b"",
                 destinationId=destination_id,
-                portNum=REPLY_APP,
-                wantAck=True,
+                portNum=TRACEROUTE_APP,
+                wantAck=False,
                 wantResponse=True,
                 onResponse=callback,
                 channelIndex=self.default_mesh_channel_index,
@@ -709,16 +772,18 @@ class MeshtasticGatewayServer(irc.server.IRCServer):
                 return
             portnum = str(decoded.get("portnum", "UNKNOWN"))
             sender_name = self.get_node_name(packet.get("from", "UNKNOWN"))
-            rssi = packet.get("rssi", "N/A")
-            snr = packet.get("snr", "N/A")
-            if portnum == "TEXT_MESSAGE_APP" and isinstance(decoded.get("text"), str):
-                recipient = packet.get("to")
-                direct = recipient not in ("^all", 0xFFFFFFFF, "4294967295")
-                if direct and not self._is_for_local_node(recipient):
+            rssi = _metric(packet, "rxRssi", "rssi")
+            snr = _metric(packet, "rxSnr", "snr")
+            if portnum == "TEXT_MESSAGE_APP":
+                text = _message_text(decoded)
+                if text is None:
                     return
-                channel_index = packet.get("channel", "?")
+                direct = not _is_broadcast(packet)
+                if direct and not self._is_for_local_node(packet):
+                    return
+                channel_index = packet.get("channel", 0)
                 label = "DM From" if direct else ""
-                body = f"{label} <{sender_name}>: {decoded['text']}" if direct else f"<{sender_name}> {decoded['text']}"
+                body = f"{label} <{sender_name}>: {text}" if direct else f"<{sender_name}> {text}"
                 self._send_server_message_to_control_channel(body, f"[MESH Rx ch{channel_index} RSSI:{rssi} SNR:{snr}]")
             elif portnum == "REPLY_APP":
                 self._send_server_message_to_control_channel(
@@ -728,9 +793,9 @@ class MeshtasticGatewayServer(irc.server.IRCServer):
                 position = decoded.get("position", decoded)
                 if not isinstance(position, Mapping):
                     return
-                lat = position.get("latitude")
-                lon = position.get("longitude")
-                if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                lat = _degrees(position, "latitude")
+                lon = _degrees(position, "longitude")
+                if lat is not None and lon is not None:
                     altitude = position.get("altitude")
                     suffix = f", Alt {altitude}m" if isinstance(altitude, (int, float)) else ""
                     self._send_server_message_to_control_channel(
@@ -745,7 +810,7 @@ class MeshtasticGatewayServer(irc.server.IRCServer):
         except Exception:
             logging.exception("Failed to process Meshtastic packet")
 
-    def _is_for_local_node(self, recipient: object) -> bool:
+    def _is_for_local_node(self, packet: Mapping[str, Any]) -> bool:
         info = self.get_my_node_info() or {}
         identifiers = {str(info.get("num", ""))}
         user = info.get("user", {})
@@ -754,7 +819,10 @@ class MeshtasticGatewayServer(irc.server.IRCServer):
         my_info = getattr(self.mesh_interface, "myInfo", None)
         identifiers.add(str(getattr(my_info, "my_node_num", "")))
         identifiers.add(str(getattr(self.mesh_interface, "my_node_num", "")))
-        return str(recipient) in identifiers
+        identifiers.discard("")
+        candidates = {str(packet.get("to", "")), str(packet.get("toId", ""))}
+        candidates.discard("")
+        return bool(candidates & identifiers)
 
     def disconnect_all(self, reason: str = "Server shutting down") -> None:
         with self.state_lock:

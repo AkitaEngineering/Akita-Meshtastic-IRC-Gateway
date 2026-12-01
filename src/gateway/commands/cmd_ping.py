@@ -1,10 +1,20 @@
-"""PING command using Meshtastic's REPLY_APP echo service."""
+"""PING command. Production nodes answer a traceroute; the example REPLY_APP module is not built in."""
 
 import time
 from collections.abc import Mapping
 
 COMMAND_NAME = "PING"
-COMMAND_HELP = "PING <node_id|shortname|nodenum> - Requests an echo reply from a node"
+COMMAND_HELP = "PING <node_id|shortname|nodenum> - Requests a traceroute echo and reports the response time"
+
+
+def _route_suffix(server, decoded):
+    traceroute = decoded.get("traceroute") if isinstance(decoded, Mapping) else None
+    if not isinstance(traceroute, Mapping):
+        return ""
+    route = traceroute.get("route")
+    if not isinstance(route, list) or not route:
+        return " (direct)"
+    return " via " + " > ".join(server.get_node_name(node) for node in route)
 
 
 def execute(server, connection, nick, args):
@@ -24,8 +34,8 @@ def execute(server, connection, nick, args):
         decoded = packet.get("decoded", {}) if isinstance(packet, Mapping) else {}
         portnum = decoded.get("portnum") if isinstance(decoded, Mapping) else None
         elapsed_ms = (time.monotonic() - started) * 1000
-        if portnum == "REPLY_APP":
-            connection.notice(nick, f"PONG from {target_spec} in {elapsed_ms:.0f} ms.")
+        if portnum == "TRACEROUTE_APP":
+            connection.notice(nick, f"PONG from {target_spec} in {elapsed_ms:.0f} ms{_route_suffix(server, decoded)}.")
             return
         routing = decoded.get("routing", {}) if isinstance(decoded, Mapping) else {}
         reason = routing.get("errorReason", "NO_RESPONSE") if isinstance(routing, Mapping) else "NO_RESPONSE"

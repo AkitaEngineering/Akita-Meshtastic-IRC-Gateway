@@ -8,7 +8,7 @@ Commands are case-insensitive and must be sent in the configured control channel
 | `SEND <message>` | Broadcast text on the configured Meshtastic channel. |
 | `DM <node> <message>` | Send a reliable direct message and report its ACK/NAK callback. |
 | `ALARM <message>` | Send a high-priority Meshtastic `ALERT_APP` packet. |
-| `PING <node>` | Request an echo using Meshtastic `REPLY_APP` and report response time. |
+| `PING <node>` | Request a traceroute echo and report the response time. |
 | `NODES` | List cached nodes by most recent activity. |
 | `INFO <node>` | Show cached identity, signal, metrics, uptime, and position fields. |
 | `LOCATION` | Show the gateway node's reported GPS fix and an OpenStreetMap link. |

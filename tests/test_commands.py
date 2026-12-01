@@ -4,9 +4,10 @@ import datetime
 
 import pytest
 
+from gateway import config
 from gateway.commands.cmd_hfconditions import parse_swpc_products
 from gateway.commands.cmd_weather import _local_api_time
-from gateway.main import initialize_meshtastic_interface, parse_args
+from gateway.main import _is_loopback_bind, initialize_meshtastic_interface, main, parse_args
 from gateway.server import MockMeshtasticInterface
 
 
@@ -48,3 +49,19 @@ def test_mock_mode_is_explicit_and_argument_validation_is_strict():
 def test_real_mode_requires_a_connection_target():
     with pytest.raises(RuntimeError, match="configure --mesh-port"):
         initialize_meshtastic_interface(None, None, use_mock=False)
+
+
+def test_startup_fails_closed_without_a_radio_or_mock(monkeypatch):
+    monkeypatch.setattr(config, "MESH_DEVICE_PORT", None)
+    monkeypatch.setattr(config, "MESH_DEVICE_HOST", None)
+    assert main([]) == 1
+
+
+def test_non_loopback_listener_requires_tls_and_password(monkeypatch):
+    assert _is_loopback_bind("::1")
+    assert _is_loopback_bind("localhost")
+    assert not _is_loopback_bind("0.0.0.0")
+    monkeypatch.setattr(config, "IRC_PASSWORD", None)
+    assert main(["--host", "0.0.0.0", "--mock"]) == 2
+    monkeypatch.setattr(config, "IRC_PASSWORD", "secret")
+    assert main(["--host", "0.0.0.0", "--mock"]) == 2

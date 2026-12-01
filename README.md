@@ -97,7 +97,7 @@ Connect an IRC client, enable TLS when configured, provide the server password, 
 - `SEND <message>` — broadcast a text message.
 - `DM <node> <message>` — send a reliable direct message and report ACK/NAK.
 - `ALARM <message>` — send a high-priority Meshtastic alert packet.
-- `PING <node>` — use Meshtastic `REPLY_APP` to request an echo.
+- `PING <node>` — request a traceroute echo and report the response time.
 - `NODES`, `INFO <node>`, `LOCATION`, `STATS`, `TIME` — inspect gateway state.
 - `WEATHER` — query OpenWeatherMap when configured.
 - `HFCONDITIONS` — query current NOAA SWPC Kp, solar flux, and scale products.
